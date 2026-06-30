@@ -10,5 +10,10 @@
  */
 
 #include <torch/extension.h>
+#include <tuple>
 
 torch::Tensor distCUDA2(const torch::Tensor& points);
+
+// Returns (idx, dist2), each [P, K]: K nearest neighbours (self included as neighbour 0,
+// matching pointops.knn_query). dist2 holds squared distances.
+std::tuple<torch::Tensor, torch::Tensor> knnIndices(const torch::Tensor& points, const int K);

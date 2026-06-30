@@ -16,6 +16,9 @@ class SimpleKNN
 {
 public:
 	static void knn(int P, float3* points, float* meanDists);
+	// K-nearest-neighbour indices (and squared distances), self included as neighbour 0
+	// (matches pointops.knn_query semantics). idx/dist2 are [P, K] row-major.
+	static void knnIndices(int P, float3* points, int K, int* idx, float* dist2);
 };
 
 #endif

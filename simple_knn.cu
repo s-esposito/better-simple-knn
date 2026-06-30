@@ -220,3 +220,118 @@ void SimpleKNN::knn(int P, float3* points, float* meanDists)
 
 	cudaFree(result);
 }
+
+// Insertion-sort variant of updateKBest that carries the neighbour's index alongside its
+// squared distance, keeping knnDist[]/knnIdx[] sorted ascending (the K nearest so far).
+template<int K>
+__device__ void updateKBestIdx(const float3& ref, const float3& point, int point_idx, float* knnDist, int* knnIdx)
+{
+	float3 d = { point.x - ref.x, point.y - ref.y, point.z - ref.z };
+	float dist = d.x * d.x + d.y * d.y + d.z * d.z;
+	// Fast reject: knnDist[] is sorted ascending, so a candidate no closer than the current
+	// K-th best can't enter -- skip the O(K) insertion scan (the common case during a scan).
+	if (dist >= knnDist[K - 1])
+		return;
+	int idx = point_idx;
+	for (int j = 0; j < K; j++)
+	{
+		if (knnDist[j] > dist)
+		{
+			float td = knnDist[j]; knnDist[j] = dist; dist = td;
+			int ti = knnIdx[j]; knnIdx[j] = idx; idx = ti;
+		}
+	}
+}
+
+// Per-point exact K-NN (self included as neighbour 0, dist 0) using the same Morton-box pruning
+// as boxMeanDist. Writes out_idx/out_dist2 as [P, K] row-major, keyed by the original point index.
+template<int K>
+__global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices, const MinMax* boxes, int* out_idx, float* out_dist2)
+{
+	int idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	int self = indices[idx];
+	float3 point = points[self];
+
+	float best[K];
+	int bestI[K];
+	for (int j = 0; j < K; j++) { best[j] = FLT_MAX; bestI[j] = -1; }
+
+	// Seed the prune threshold from the Morton-neighbour window (self at dist 0 is included).
+	for (int i = max(0, idx - K); i <= min(P - 1, idx + K); i++)
+		updateKBestIdx<K>(point, points[indices[i]], indices[i], best, bestI);
+
+	float reject = best[K - 1];
+	for (int j = 0; j < K; j++) { best[j] = FLT_MAX; bestI[j] = -1; }
+
+	// Exact scan over non-pruned boxes; each point (incl. self) is visited exactly once.
+	for (int b = 0; b < (P + BOX_SIZE - 1) / BOX_SIZE; b++)
+	{
+		MinMax box = boxes[b];
+		float dist = distBoxPoint(box, point);
+		if (dist > reject || dist > best[K - 1])
+			continue;
+
+		for (int i = b * BOX_SIZE; i < min(P, (b + 1) * BOX_SIZE); i++)
+			updateKBestIdx<K>(point, points[indices[i]], indices[i], best, bestI);
+	}
+
+	for (int j = 0; j < K; j++)
+	{
+		out_idx[self * K + j] = bestI[j];
+		out_dist2[self * K + j] = best[j];
+	}
+}
+
+void SimpleKNN::knnIndices(int P, float3* points, int K, int* idx, float* dist2)
+{
+	float3* result;
+	cudaMalloc(&result, sizeof(float3));
+	size_t temp_storage_bytes;
+
+	float3 init = { 0, 0, 0 }, minn, maxx;
+
+	cub::DeviceReduce::Reduce(nullptr, temp_storage_bytes, points, result, P, CustomMin(), init);
+	thrust::device_vector<char> temp_storage(temp_storage_bytes);
+
+	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMin(), init);
+	cudaMemcpy(&minn, result, sizeof(float3), cudaMemcpyDeviceToHost);
+
+	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMax(), init);
+	cudaMemcpy(&maxx, result, sizeof(float3), cudaMemcpyDeviceToHost);
+
+	thrust::device_vector<uint32_t> morton(P);
+	thrust::device_vector<uint32_t> morton_sorted(P);
+	coord2Morton << <(P + 255) / 256, 256 >> > (P, points, minn, maxx, morton.data().get());
+
+	thrust::device_vector<uint32_t> indices(P);
+	thrust::sequence(indices.begin(), indices.end());
+	thrust::device_vector<uint32_t> indices_sorted(P);
+
+	cub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
+	temp_storage.resize(temp_storage_bytes);
+
+	cub::DeviceRadixSort::SortPairs(temp_storage.data().get(), temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
+
+	uint32_t num_boxes = (P + BOX_SIZE - 1) / BOX_SIZE;
+	thrust::device_vector<MinMax> boxes(num_boxes);
+	boxMinMax << <num_boxes, BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get());
+
+	// boxKNN keeps best[K]/bestI[K] in registers, so it can't run BOX_SIZE(=1024) threads/block
+	// (exceeds the 64K-register/block limit for larger K). It indexes queries by global thread
+	// rank, independent of the box layout, so launch it with a small block instead.
+	const int KNN_THREADS = 256;
+	uint32_t knn_blocks = (P + KNN_THREADS - 1) / KNN_THREADS;
+	switch (K)
+	{
+	case 3:  boxKNN<3>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	case 4:  boxKNN<4>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	case 8:  boxKNN<8>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	}
+
+	cudaFree(result);
+}
