@@ -15,5 +15,6 @@
 torch::Tensor distCUDA2(const torch::Tensor& points);
 
 // Returns (idx, dist2), each [P, K]: K nearest neighbours (self included as neighbour 0,
-// matching pointops.knn_query). dist2 holds squared distances.
-std::tuple<torch::Tensor, torch::Tensor> knnIndices(const torch::Tensor& points, const int K);
+// matching pointops.knn_query). dist2 holds squared distances. `offset` (optional) gives
+// cumulative per-cloud counts (pointops convention) for batched, per-cloud KNN.
+std::tuple<torch::Tensor, torch::Tensor> knnIndices(const torch::Tensor& points, const int K, torch::optional<torch::Tensor> offset);

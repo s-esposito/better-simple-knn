@@ -244,9 +244,10 @@ __device__ void updateKBestIdx(const float3& ref, const float3& point, int point
 }
 
 // Per-point exact K-NN (self included as neighbour 0, dist 0) using the same Morton-box pruning
-// as boxMeanDist. Writes out_idx/out_dist2 as [P, K] row-major, keyed by the original point index.
+// as boxMeanDist. `points`/`indices` are this cloud's slice; `base` is its start in the
+// concatenated batch, so rows and neighbour indices are written as global ([base, base+P)).
 template<int K>
-__global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices, const MinMax* boxes, int* out_idx, float* out_dist2)
+__global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices, const MinMax* boxes, int base, int* out_idx, float* out_dist2)
 {
 	int idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -259,33 +260,33 @@ __global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices
 	int bestI[K];
 	for (int j = 0; j < K; j++) { best[j] = FLT_MAX; bestI[j] = -1; }
 
-	// Seed the prune threshold from the Morton-neighbour window (self at dist 0 is included).
-	for (int i = max(0, idx - K); i <= min(P - 1, idx + K); i++)
+	uint32_t num_boxes = (P + BOX_SIZE - 1) / BOX_SIZE;
+	uint32_t own = idx / BOX_SIZE;
+
+	// Scan the query's own box first: it holds self (dist 0) and most near neighbours, so
+	// best[K-1] is seeded tight and the remaining boxes prune well -- no separate window pass.
+	for (int i = own * BOX_SIZE; i < min(P, (own + 1) * BOX_SIZE); i++)
 		updateKBestIdx<K>(point, points[indices[i]], indices[i], best, bestI);
 
-	float reject = best[K - 1];
-	for (int j = 0; j < K; j++) { best[j] = FLT_MAX; bestI[j] = -1; }
-
-	// Exact scan over non-pruned boxes; each point (incl. self) is visited exactly once.
-	for (int b = 0; b < (P + BOX_SIZE - 1) / BOX_SIZE; b++)
+	// Exact scan over the other non-pruned boxes; each point is visited exactly once.
+	for (uint32_t b = 0; b < num_boxes; b++)
 	{
-		MinMax box = boxes[b];
-		float dist = distBoxPoint(box, point);
-		if (dist > reject || dist > best[K - 1])
+		if (b == own)
 			continue;
-
+		if (distBoxPoint(boxes[b], point) > best[K - 1])
+			continue;
 		for (int i = b * BOX_SIZE; i < min(P, (b + 1) * BOX_SIZE); i++)
 			updateKBestIdx<K>(point, points[indices[i]], indices[i], best, bestI);
 	}
 
 	for (int j = 0; j < K; j++)
 	{
-		out_idx[self * K + j] = bestI[j];
-		out_dist2[self * K + j] = best[j];
+		out_idx[(base + self) * K + j] = bestI[j] < 0 ? -1 : base + bestI[j];
+		out_dist2[(base + self) * K + j] = best[j];
 	}
 }
 
-void SimpleKNN::knnIndices(int P, float3* points, int K, int* idx, float* dist2)
+void SimpleKNN::knnIndices(int P, float3* points, int base, int K, int* idx, float* dist2)
 {
 	float3* result;
 	cudaMalloc(&result, sizeof(float3));
@@ -322,15 +323,15 @@ void SimpleKNN::knnIndices(int P, float3* points, int K, int* idx, float* dist2)
 	// boxKNN keeps best[K]/bestI[K] in registers, so it can't run BOX_SIZE(=1024) threads/block
 	// (exceeds the 64K-register/block limit for larger K). It indexes queries by global thread
 	// rank, independent of the box layout, so launch it with a small block instead.
-	const int KNN_THREADS = 256;
+	const int KNN_THREADS = 128;
 	uint32_t knn_blocks = (P + KNN_THREADS - 1) / KNN_THREADS;
 	switch (K)
 	{
-	case 3:  boxKNN<3>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
-	case 4:  boxKNN<4>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
-	case 8:  boxKNN<8>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
-	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
-	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), idx, dist2); break;
+	case 3:  boxKNN<3>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
+	case 4:  boxKNN<4>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
+	case 8:  boxKNN<8>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
+	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
+	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
 	}
 
 	cudaFree(result);

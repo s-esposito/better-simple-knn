@@ -14,5 +14,6 @@
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("distCUDA2", &distCUDA2);
-  m.def("knn_indices", &knnIndices);
+  m.def("knn_indices", &knnIndices,
+        pybind11::arg("points"), pybind11::arg("K"), pybind11::arg("offset") = pybind11::none());
 }
