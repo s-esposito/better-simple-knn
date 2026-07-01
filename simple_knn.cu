@@ -183,22 +183,25 @@ __global__ void boxMeanDist(uint32_t P, float3* points, uint32_t* indices, MinMa
 	dists[indices[idx]] = (best[0] + best[1] + best[2]) / 3.0f;
 }
 
-void SimpleKNN::knn(int P, float3* points, float* meanDists)
+// Shared setup for the Morton-box KNN kernels: reduce the point-cloud bbox, Morton-sort the
+// points, and build the per-BOX_SIZE bounding boxes. Fills indices_sorted (the Morton
+// permutation) and boxes; used by both knn (distCUDA2) and knnIndices.
+static void buildMortonBoxes(int P, float3* points,
+                             thrust::device_vector<uint32_t>& indices_sorted,
+                             thrust::device_vector<MinMax>& boxes)
 {
-	float3* result;
-	cudaMalloc(&result, sizeof(float3));
 	size_t temp_storage_bytes;
-
 	float3 init = { 0, 0, 0 }, minn, maxx;
+	thrust::device_vector<float3> result(1);
 
-	cub::DeviceReduce::Reduce(nullptr, temp_storage_bytes, points, result, P, CustomMin(), init);
+	cub::DeviceReduce::Reduce(nullptr, temp_storage_bytes, points, result.data().get(), P, CustomMin(), init);
 	thrust::device_vector<char> temp_storage(temp_storage_bytes);
 
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMin(), init);
-	cudaMemcpy(&minn, result, sizeof(float3), cudaMemcpyDeviceToHost);
+	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result.data().get(), P, CustomMin(), init);
+	cudaMemcpy(&minn, result.data().get(), sizeof(float3), cudaMemcpyDeviceToHost);
 
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMax(), init);
-	cudaMemcpy(&maxx, result, sizeof(float3), cudaMemcpyDeviceToHost);
+	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result.data().get(), P, CustomMax(), init);
+	cudaMemcpy(&maxx, result.data().get(), sizeof(float3), cudaMemcpyDeviceToHost);
 
 	thrust::device_vector<uint32_t> morton(P);
 	thrust::device_vector<uint32_t> morton_sorted(P);
@@ -206,19 +209,24 @@ void SimpleKNN::knn(int P, float3* points, float* meanDists)
 
 	thrust::device_vector<uint32_t> indices(P);
 	thrust::sequence(indices.begin(), indices.end());
-	thrust::device_vector<uint32_t> indices_sorted(P);
+	indices_sorted.resize(P);
 
 	cub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
 	temp_storage.resize(temp_storage_bytes);
 
 	cub::DeviceRadixSort::SortPairs(temp_storage.data().get(), temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
 
-	uint32_t num_boxes = (P + BOX_SIZE - 1) / BOX_SIZE;
-	thrust::device_vector<MinMax> boxes(num_boxes);
-	boxMinMax << <num_boxes, BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get());
-	boxMeanDist << <num_boxes, BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get(), meanDists);
+	boxes.resize((P + BOX_SIZE - 1) / BOX_SIZE);
+	boxMinMax << <(uint32_t)boxes.size(), BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get());
+}
 
-	cudaFree(result);
+void SimpleKNN::knn(int P, float3* points, float* meanDists)
+{
+	thrust::device_vector<uint32_t> indices_sorted;
+	thrust::device_vector<MinMax> boxes;
+	buildMortonBoxes(P, points, indices_sorted, boxes);
+
+	boxMeanDist << <(uint32_t)boxes.size(), BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get(), meanDists);
 }
 
 // Insertion-sort variant of updateKBest that carries the neighbour's index alongside its
@@ -288,37 +296,9 @@ __global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices
 
 void SimpleKNN::knnIndices(int P, float3* points, int base, int K, int* idx, float* dist2)
 {
-	float3* result;
-	cudaMalloc(&result, sizeof(float3));
-	size_t temp_storage_bytes;
-
-	float3 init = { 0, 0, 0 }, minn, maxx;
-
-	cub::DeviceReduce::Reduce(nullptr, temp_storage_bytes, points, result, P, CustomMin(), init);
-	thrust::device_vector<char> temp_storage(temp_storage_bytes);
-
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMin(), init);
-	cudaMemcpy(&minn, result, sizeof(float3), cudaMemcpyDeviceToHost);
-
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result, P, CustomMax(), init);
-	cudaMemcpy(&maxx, result, sizeof(float3), cudaMemcpyDeviceToHost);
-
-	thrust::device_vector<uint32_t> morton(P);
-	thrust::device_vector<uint32_t> morton_sorted(P);
-	coord2Morton << <(P + 255) / 256, 256 >> > (P, points, minn, maxx, morton.data().get());
-
-	thrust::device_vector<uint32_t> indices(P);
-	thrust::sequence(indices.begin(), indices.end());
-	thrust::device_vector<uint32_t> indices_sorted(P);
-
-	cub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
-	temp_storage.resize(temp_storage_bytes);
-
-	cub::DeviceRadixSort::SortPairs(temp_storage.data().get(), temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
-
-	uint32_t num_boxes = (P + BOX_SIZE - 1) / BOX_SIZE;
-	thrust::device_vector<MinMax> boxes(num_boxes);
-	boxMinMax << <num_boxes, BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get());
+	thrust::device_vector<uint32_t> indices_sorted;
+	thrust::device_vector<MinMax> boxes;
+	buildMortonBoxes(P, points, indices_sorted, boxes);
 
 	// boxKNN keeps best[K]/bestI[K] in registers, so it can't run BOX_SIZE(=1024) threads/block
 	// (exceeds the 64K-register/block limit for larger K). It indexes queries by global thread
@@ -333,6 +313,4 @@ void SimpleKNN::knnIndices(int P, float3* points, int base, int K, int* idx, flo
 	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
 	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
 	}
-
-	cudaFree(result);
 }
