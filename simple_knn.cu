@@ -19,8 +19,8 @@
 #include <cub/device/device_radix_sort.cuh>
 #include <vector>
 #include <cuda_runtime_api.h>
-#include <thrust/device_vector.h>
-#include <thrust/sequence.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <algorithm>
 #define __CUDACC__
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -61,14 +61,34 @@ __host__ __device__ uint32_t coord2Morton(float3 coord, float3 minn, float3 maxx
 	return x | (y << 1) | (z << 2);
 }
 
-__global__ void coord2Morton(int P, const float3* points, float3 minn, float3 maxx, uint32_t* codes)
+// bbox = {min, max} on the device, so the host never waits for the bbox reduction.
+__global__ void coord2Morton(int P, const float3* points, const float3* bbox, uint32_t* codes)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
 		return;
 
-	codes[idx] = coord2Morton(points[idx], minn, maxx);
+	codes[idx] = coord2Morton(points[idx], bbox[0], bbox[1]);
 }
+
+__global__ void iota(int P, uint32_t* out)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx < P)
+		out[idx] = idx;
+}
+
+// Scratch memory from PyTorch's caching allocator. Unlike a device_vector (raw cudaMalloc/cudaFree,
+// and cudaFree synchronizes the device), allocating and freeing it does not sync.
+struct TorchBuffer
+{
+	void* ptr;
+	explicit TorchBuffer(size_t bytes) : ptr(bytes ? c10::cuda::CUDACachingAllocator::raw_alloc(bytes) : nullptr) {}
+	~TorchBuffer() { if (ptr) c10::cuda::CUDACachingAllocator::raw_delete(ptr); }
+	TorchBuffer(const TorchBuffer&) = delete;
+	TorchBuffer& operator=(const TorchBuffer&) = delete;
+	template<typename T> T* as() const { return static_cast<T*>(ptr); }
+};
 
 struct MinMax
 {
@@ -186,47 +206,36 @@ __global__ void boxMeanDist(uint32_t P, float3* points, uint32_t* indices, MinMa
 // Shared setup for the Morton-box KNN kernels: reduce the point-cloud bbox, Morton-sort the
 // points, and build the per-BOX_SIZE bounding boxes. Fills indices_sorted (the Morton
 // permutation) and boxes; used by both knn (distCUDA2) and knnIndices.
-static void buildMortonBoxes(int P, float3* points,
-                             thrust::device_vector<uint32_t>& indices_sorted,
-                             thrust::device_vector<MinMax>& boxes)
+// indices_sorted must hold P entries and boxes (P + BOX_SIZE - 1) / BOX_SIZE. Nothing here syncs.
+static void buildMortonBoxes(int P, float3* points, uint32_t* indices_sorted, MinMax* boxes)
 {
-	size_t temp_storage_bytes;
-	float3 init = { 0, 0, 0 }, minn, maxx;
-	thrust::device_vector<float3> result(1);
+	float3 init = { 0, 0, 0 };
+	TorchBuffer bbox(2 * sizeof(float3));  // {min, max}
+	TorchBuffer morton(P * sizeof(uint32_t)), morton_sorted(P * sizeof(uint32_t)), indices(P * sizeof(uint32_t));
 
-	cub::DeviceReduce::Reduce(nullptr, temp_storage_bytes, points, result.data().get(), P, CustomMin(), init);
-	thrust::device_vector<char> temp_storage(temp_storage_bytes);
+	size_t reduce_bytes = 0, sort_bytes = 0;
+	cub::DeviceReduce::Reduce(nullptr, reduce_bytes, points, bbox.as<float3>(), P, CustomMin(), init);
+	cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, morton.as<uint32_t>(), morton_sorted.as<uint32_t>(), indices.as<uint32_t>(), indices_sorted, P);
+	TorchBuffer temp_storage(std::max(reduce_bytes, sort_bytes));
 
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result.data().get(), P, CustomMin(), init);
-	cudaMemcpy(&minn, result.data().get(), sizeof(float3), cudaMemcpyDeviceToHost);
+	cub::DeviceReduce::Reduce(temp_storage.ptr, reduce_bytes, points, bbox.as<float3>(), P, CustomMin(), init);
+	cub::DeviceReduce::Reduce(temp_storage.ptr, reduce_bytes, points, bbox.as<float3>() + 1, P, CustomMax(), init);
 
-	cub::DeviceReduce::Reduce(temp_storage.data().get(), temp_storage_bytes, points, result.data().get(), P, CustomMax(), init);
-	cudaMemcpy(&maxx, result.data().get(), sizeof(float3), cudaMemcpyDeviceToHost);
+	coord2Morton << <(P + 255) / 256, 256 >> > (P, points, bbox.as<float3>(), morton.as<uint32_t>());
+	iota << <(P + 255) / 256, 256 >> > (P, indices.as<uint32_t>());
 
-	thrust::device_vector<uint32_t> morton(P);
-	thrust::device_vector<uint32_t> morton_sorted(P);
-	coord2Morton << <(P + 255) / 256, 256 >> > (P, points, minn, maxx, morton.data().get());
+	cub::DeviceRadixSort::SortPairs(temp_storage.ptr, sort_bytes, morton.as<uint32_t>(), morton_sorted.as<uint32_t>(), indices.as<uint32_t>(), indices_sorted, P);
 
-	thrust::device_vector<uint32_t> indices(P);
-	thrust::sequence(indices.begin(), indices.end());
-	indices_sorted.resize(P);
-
-	cub::DeviceRadixSort::SortPairs(nullptr, temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
-	temp_storage.resize(temp_storage_bytes);
-
-	cub::DeviceRadixSort::SortPairs(temp_storage.data().get(), temp_storage_bytes, morton.data().get(), morton_sorted.data().get(), indices.data().get(), indices_sorted.data().get(), P);
-
-	boxes.resize((P + BOX_SIZE - 1) / BOX_SIZE);
-	boxMinMax << <(uint32_t)boxes.size(), BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get());
+	boxMinMax << <(P + BOX_SIZE - 1) / BOX_SIZE, BOX_SIZE >> > (P, points, indices_sorted, boxes);
 }
 
 void SimpleKNN::knn(int P, float3* points, float* meanDists)
 {
-	thrust::device_vector<uint32_t> indices_sorted;
-	thrust::device_vector<MinMax> boxes;
-	buildMortonBoxes(P, points, indices_sorted, boxes);
+	uint32_t num_boxes = (P + BOX_SIZE - 1) / BOX_SIZE;
+	TorchBuffer indices_sorted(P * sizeof(uint32_t)), boxes(num_boxes * sizeof(MinMax));
+	buildMortonBoxes(P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>());
 
-	boxMeanDist << <(uint32_t)boxes.size(), BOX_SIZE >> > (P, points, indices_sorted.data().get(), boxes.data().get(), meanDists);
+	boxMeanDist << <num_boxes, BOX_SIZE >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), meanDists);
 }
 
 // Insertion-sort variant of updateKBest that carries the neighbour's index alongside its
@@ -296,9 +305,8 @@ __global__ void boxKNN(uint32_t P, const float3* points, const uint32_t* indices
 
 void SimpleKNN::knnIndices(int P, float3* points, int base, int K, int* idx, float* dist2)
 {
-	thrust::device_vector<uint32_t> indices_sorted;
-	thrust::device_vector<MinMax> boxes;
-	buildMortonBoxes(P, points, indices_sorted, boxes);
+	TorchBuffer indices_sorted(P * sizeof(uint32_t)), boxes((P + BOX_SIZE - 1) / BOX_SIZE * sizeof(MinMax));
+	buildMortonBoxes(P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>());
 
 	// boxKNN keeps best[K]/bestI[K] in registers, so it can't run BOX_SIZE(=1024) threads/block
 	// (exceeds the 64K-register/block limit for larger K). It indexes queries by global thread
@@ -307,10 +315,10 @@ void SimpleKNN::knnIndices(int P, float3* points, int base, int K, int* idx, flo
 	uint32_t knn_blocks = (P + KNN_THREADS - 1) / KNN_THREADS;
 	switch (K)
 	{
-	case 3:  boxKNN<3>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
-	case 4:  boxKNN<4>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
-	case 8:  boxKNN<8>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
-	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
-	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.data().get(), boxes.data().get(), base, idx, dist2); break;
+	case 3:  boxKNN<3>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), base, idx, dist2); break;
+	case 4:  boxKNN<4>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), base, idx, dist2); break;
+	case 8:  boxKNN<8>  << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), base, idx, dist2); break;
+	case 16: boxKNN<16> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), base, idx, dist2); break;
+	case 32: boxKNN<32> << <knn_blocks, KNN_THREADS >> > (P, points, indices_sorted.as<uint32_t>(), boxes.as<MinMax>(), base, idx, dist2); break;
 	}
 }
